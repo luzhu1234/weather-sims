@@ -1,0 +1,20 @@
+[package]
+name = "weather-sim"
+version = "0.2.0"
+edition = "2024"
+
+[dependencies]
+# 锁定版本：eframe 0.37 的 App trait 改为 ui()，rand 0.10 移除 distributions/thread_rng，
+# 本代码按 0.31 / 0.8 的 API 编写，故精确锁定，避免自动升级导致编译失败。
+eframe = "=0.31.1"
+rand = "=0.8.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lib]
+name = "weather_sim"
+path = "src/lib.rs"
+
+[[bin]]
+name = "wx-ops"
+path = "src/main.rs"

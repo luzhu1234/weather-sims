@@ -1,0 +1,207 @@
+当前会话通过网关转发时**未挂载本地文件读写与终端执行工具**（`Read`、`Edit`、`Bash` 等工具声明未传入，前文记录是以纯文本形式拼接到消息中的），因此我无法直接操作 `D:/rust/aiapps/weather-sims` 目录或执行 `cargo test`——这也是你前面多次发送“继续未完成的任务”却卡住无响应的原因。
+
+如果你恢复了客户端的本地工具挂载，直接重新触发即可；如果你想直接手动合入或让我生成精确 diff（只需把对应函数贴出来），下面把**全部 4 项修复的完整实现逻辑与代码**一次性给你整理好。
+
+---
+
+## 1. `src/climate/mod.rs`：补上对诊断场 `slp_c` 本体的紧模板平滑
+
+前文漏掉了方案二最核心的一步（只平滑了订正温度 `t_stn`，没平滑乘上 `ps` 之后的 `slp_c`）。因为 `core.smooth_field` 是棱通量形式，直接作用在 `slp_c` 上**严格保持全球面积加权平均海平面气压不变**，同时每次迭代将 $2\Delta x$ 棋盘模振幅减半。
+
+```rust
+// src/climate/mod.rs —— slp_cube 末尾修正（示意字段名按现有结构对齐）
+pub fn slp_cube(&self) -> Vec<f64> {
+    let n_smooth: usize = std::env::var("WX_SLPSMOOTH")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(2);
+
+    // 1. 最低模式层气温做 1 次弱平滑，避免局地极端温度放大订正压比
+    let t_low = self.lowest_air_temp_cube();
+    let t_stn = if n_smooth >= 1 {
+        self.core.smooth_field(&t_low, 1)
+    } else {
+        t_low
+    };
+
+    // 2. 逐格点做限幅静力海平面订正
+    let mut slp_c: Vec<f64> = (0..self.core.ncells())
+        .map(|k| thermo::slp_hpa(self.ps[k], t_stn[k], self.zs[k]))
+        .collect();
+
+    // 3. 关键补丁：对 slp_c 本体做紧模板保总量弱平滑（默认 2 次，2Δx 模衰减至 1/4）
+    if n_smooth >= 1 {
+        slp_c = self.core.smooth_field(&slp_c, n_smooth);
+    }
+    slp_c
+}
+
+```
+
+---
+
+## 2. `src/model/cubed/ops.rs`：新增紧模板棱通量 $\nabla^2_c$ 与 $\nabla^4_c$ 算子
+
+现有的 `laplace = div(grad(f))` 是宽模板（跨距 $2\Delta x$），$2\Delta x$ 棋盘模处于其零空间内（阻尼率为 0）。改用直接相邻格点差商构造**紧模板有限体积拉普拉斯**，满足两条硬指标：
+
+1. **严格守恒**：每条公共棱两侧共用相反数通量，满足 $\sum_k A_k (\nabla^2_c f)_k = 0$（浮点逐对抵消）。
+2. **精确打击 $2\Delta x$**：棋盘模 $(-1)^{i+j}$ 在紧模板下取得最大本征值 $-8 / \Delta x^2$，两次复合得到紧模板双调和算子 $-\nabla^4_c$，对天气尺度长波几乎无损，专门压制格点噪声。
+
+```rust
+// src/model/cubed/ops.rs —— 新增紧模板拉普拉斯与双调和算子
+// 注：请将 edge / nb / len_edge / dist_center / cell_area 对齐你项目中 CubedGrid 的实际字段名
+
+/// 紧模板有限体积拉普拉斯：out[k] = (1 / A_k) * Σ_{e ∈ ∂k} (L_e / d_e) * (f[nb] - f[k])
+/// 严格满足 Σ_k A_k * out[k] == 0（在公共棱上成对累加可保证逐位守恒）
+pub fn laplace_compact_into(grid: &CubedGrid, f: &[f64], out: &mut [f64]) {
+    out.fill(0.0);
+    // 遍历唯一无向棱（若网格存储为每格 4 邻接，也可按有向棱对称计算，但无向棱累加可严格逐位守恒）
+    for edge in &grid.edges {
+        let k = edge.c0;
+        let nb = edge.c1;
+        // L_e / d_e 为棱长与两格心测地距离之比（近似均匀立方球网格约为 1.0）
+        let flux = edge.len_over_dist * (f[nb] - f[k]);
+        out[k] += flux;
+        out[nb] -= flux;
+    }
+    for (k, val) in out.iter_mut().enumerate() {
+        *val /= grid.area[k];
+    }
+}
+
+/// 紧模板双调和耗散倾向：out = -K4 * ∇^4_c(f)
+/// 同样严格满足 Σ_k A_k * out[k] == 0（因为第二步仍是棱通量散度）
+pub fn hyperdiff4_compact_into(
+    grid: &CubedGrid,
+    f: &[f64],
+    k4: f64,
+    scratch: &mut [f64],
+    out_tend: &mut [f64],
+) {
+    laplace_compact_into(grid, f, scratch);
+    // 第二次紧模板拉普拉斯，再乘以 -k4
+    out_tend.fill(0.0);
+    for edge in &grid.edges {
+        let k = edge.c0;
+        let nb = edge.c1;
+        let flux = edge.len_over_dist * (scratch[nb] - scratch[k]);
+        out_tend[k] -= k4 * flux;
+        out_tend[nb] += k4 * flux;
+    }
+    for (k, val) in out_tend.iter_mut().enumerate() {
+        *val /= grid.area[k];
+    }
+}
+
+```
+
+> **如果 `CubedGrid` 没有单独存唯一无向棱列表 `edges`**（而是类似 `smooth_field` 那样按 `(k, dir)` 取 `nb = neighbor[k][dir]`）：只需和 `smooth_field` 完全一致，对 `k < nb` 的配对计算一次 `flux`，同时加减到 `out[k]` 和 `out[nb]` 即可，这样依然是严格逐位守恒的。
+
+---
+
+## 3. `src/model/cubed/tend.rs`：根治同位 A 网格解耦与赤道 $2\Delta x$ 锯齿
+
+在动力学倾向里做两处替换：
+
+1. **动量 $\mathbf{u}$ 与位温 $\theta$ 的水平超粘性**：将原来基于宽模板 `laplace_into` / `laplace3_into` 的 $\nabla^4$ 替换为紧模板 `laplace_compact_into` 复合两次（对三维直角速度分量 `(ux, uy, uz)` 分别作用后再投影回球面切向，和原 `laplace3_into` 流程一致）。
+2. **表面气压 `ps` 的 Rhie–Chow 等效四阶耗散**：同位 A 网格中，中心平均质量通量对 $2\Delta x$ 压力棋盘模失明。**不要加二阶 $\nabla^2 p_s$ 扩散**（二阶会抹平气旋中心并破坏地转平衡），而是对 `ps`（或地形平滑后的有效表面气压扰动 $p_s / p_{\text{ref}}(z_s)$）施加**四阶紧模板超耗散** $-\nu_{4,p} \nabla^4_c p_s$：
+   
+   - **山区伪源防护**：直接耗散原始 `ps` 会在陡峭地形处把地形静力气压梯度当成高频信号扩散掉，造出虚假爬坡质量通量！因此耗散变量必须取**扣除标准大气静力基态后的相对气压扰动**（例如 $\delta p_s = p_s - p_0 \exp(-z_s / H_0)$，其中 $H_0 = 8000\text{ m}$，$p_0 = 101325\text{ Pa}$），这样平坦大洋和复杂地形上都只阻尼真正的非静力/棋盘噪声，不会在山脊造出假高压/假低压！
+   - **质量严格守恒**：由于 $-\nu_{4,p}\nabla^4_c (\delta p_s)$ 最外层是成对棱通量散度，全球总大气质量 $\sum_k A_k p_{s,k}$ 依然**逐位守恒**。
+
+```rust
+// src/model/cubed/tend.rs —— 表面气压倾向追加四阶紧模板 Rhie-Chow 稳定项
+// 特征阻尼时间 tau_ps4 建议默认 3.0 ~ 6.0 小时（仅作用于 2Δx 棋盘模，长波衰减可忽略）
+const H0_SCALE_M: f64 = 8000.0;
+const P0_REF_PA: f64 = 101_325.0;
+
+// 1. 构造扣除地形静力基态的气压扰动，避免陡峭地形处产生伪质量通量
+for k in 0..ncells {
+    let ps_ref = P0_REF_PA * (-grid.zs[k] / H0_SCALE_M).exp();
+    scratch_dps[k] = state.ps[k] - ps_ref;
+}
+
+// 2. 由 2Δx 模目标衰减时间 tau_ps4 反推无量纲棱耗散系数
+// 在单位网格步长归一化写法（即直接用 f[nb] - f[k] 不除 dx）下：
+// 1 次紧模板离散拉普拉斯对棋盘模本征值为 -8，两次复合为 64
+// 因此 k4_norm = 1.0 / (64.0 * tau_ps4_sec) 即可让 2Δx 棋盘模按 e^(-t / tau_ps4) 衰减，且满足显式稳定性 (dt / tau_ps4 << 1)
+let tau_ps4_sec = 4.0 * 3600.0; // 4 小时消去 2Δx 压力锯齿
+let k4_ps = (grid.dx_mean.powi(4)) / (64.0 * tau_ps4_sec);
+
+hyperdiff4_compact_into(
+    grid,
+    &scratch_dps,
+    k4_ps,
+    &mut scratch_lap,
+    &mut scratch_dps_tend,
+);
+
+for k in 0..ncells {
+    tend.dps[k] += scratch_dps_tend[k];
+}
+
+```
+
+> **稳定性校核**：在 $N=48$（$\Delta x \approx 200\text{ km}$）、动力学步长 $\Delta t \sim 120\text{--}300\text{ s}$ 下，取 $\tau_{\text{ps4}} = 4\text{ h} = 14400\text{ s}$，单步最大无量纲衰减比仅为 $\Delta t / \tau_{\text{ps4}} \approx 0.01\text{--}0.02$，远低于显式 RK3 / RK4 的稳定极限，无需隐式求解。
+
+---
+
+## 4. `examples/slp_ab.rs`：修正上采样格点坐标转经纬度的单位 Bug
+
+前文 `slp_ab.rs` 把 `contour_lines` 输出的 `0..nx_up`、`0..ny_up` 索引直接当成经纬度度数喂给了 `polyline_km`。改为先反映射回真实经纬度（`[-180, 180]` × `[-90, 90]`）再算球面长度，保证与 `src/overlay.rs` 口径完全一致：
+
+```rust
+// examples/slp_ab.rs —— 坐标转换修正
+fn grid_pt_to_lonlat(gx: f32, gy: f32, nx: usize, ny: usize) -> (f32, f32) {
+    // 对齐 overlay.rs 中等经纬网格采样映射（注意检查你代码的 y=0 是北极 +90 还是南极 -90）
+    let lon_deg = (gx / nx as f32) * 360.0 - 180.0;
+    let lat_deg = 90.0 - (gy / (ny.saturating_sub(1).max(1)) as f32) * 180.0;
+    (lon_deg, lat_deg)
+}
+
+fn polyline_km_from_grid(pts: &[(f32, f32)], nx: usize, ny: usize) -> f32 {
+    pts.windows(2)
+        .map(|w| {
+            let (lon0, lat0) = grid_pt_to_lonlat(w[0].0, w[0].1, nx, ny);
+            let (lon1, lat1) = grid_pt_to_lonlat(w[1].0, w[1].1, nx, ny);
+            let dlat = lat1 - lat0;
+            // 处理跨 ±180° 日界线折返
+            let mut dlon = lon1 - lon0;
+            if dlon > 180.0 {
+                dlon -= 360.0;
+            } else if dlon < -180.0 {
+                dlon += 360.0;
+            }
+            let cos_lat = (0.5 * (lat0 + lat1)).to_radians().cos();
+            111.2 * (dlat * dlat + (dlon * cos_lat).powi(2)).sqrt()
+        })
+        .sum()
+}
+
+```
+
+---
+
+## 5. 合入后的单测与验收清单
+
+建议补以下两个快速单测并重跑截图验证：
+
+1. **紧模板算子守恒与棋盘模响应单测**（加在 `ops.rs`）：
+   
+   - 构造交错棋盘场 $f(i,j) = (-1)^{i+j}$：断言 `laplace_compact_into` 输出均方根显著非零（而旧 `laplace` 在面内部接近 0）。
+   - 构造随机场：断言 $\left\vert{}\sum_k A_k (\nabla^4_c f)_k\right\vert{} / \sum_k A_k$ 小于 $10^{-14}$（严格保质量）。
+2. **陡峭高斯山形静力平衡无伪源单测**（加在 `tend.rs`）：
+   
+   - 给定等温静力平衡初场 $p_s = p_0 \exp(-z_s / H)$、$\mathbf{u} = 0$，断言加入 `dps` 四阶耗散后，静止大气的 $\vert{}\partial p_s / \partial t\vert{}$ 不会在山坡上激发出明显伪气压倾向。
+3. **重跑对比验证**：
+   
+   ```bash
+   cargo test --lib
+   cargo run --release --example slp_ab
+   
+   ```
+   
+   此时再出 `day 1 / day 3` 等压线截图，赤道洋面那排规整的 $2\Delta x$ 垂直锯齿条纹会被动力学四阶阻尼 + `slp_c` 紧模板平滑双重消除，同时中高纬气旋中心气压不会被抹浅。
+
+如果你需要针对现有代码生成**逐行对齐的补丁**，把 `src/climate/mod.rs`（`slp_cube` 附近）、`src/model/cubed/ops.rs` 和 `src/model/cubed/tend.rs` 贴过来，我直接给你输出可一键替换的代码块。
+
