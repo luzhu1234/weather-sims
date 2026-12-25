@@ -103,7 +103,11 @@ pub fn render_scene(
     }
     let mut ov = o.overlay;
     // 气候底图没有陆海压暗，海岸线靠单独描一条；等高线开着时 0 m 线已经在里面
-    ov.coast = overlay::wants_coast(o.layer) && !ov.elev;
+    //
+    // `WX_COAST=0` 可关闭（诊断用）：Slp 图层上那条暗灰海岸线在低分辨率
+    // 随机大陆上很显眼，容易与等压线混为一谈，做"视觉分界来自哪里"的对照时需要它消失。
+    let coast_off = std::env::var("WX_COAST").map(|v| v == "0").unwrap_or(false);
+    ov.coast = overlay::wants_coast(o.layer) && !ov.elev && !coast_off;
     let stamp = Stamp { epoch, core_gen: cache.core_gen, terrain_rev: cache.terrain_rev };
     cache.overlay.update(core, terrain, stamp, &ov);
     // 纹理里只留底图与云；等值线改走矢量（见 SceneOut 的说明）
